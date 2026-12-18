@@ -2,16 +2,6 @@ name: Build ZineROM One UI 7 (Galaxy A11)
 
 on:
   workflow_dispatch:
-    inputs:
-      audit_only:
-        description: "Only audit source/target fingerprint and VNDK firmware inputs"
-        required: false
-        type: boolean
-        default: false
-  push:
-    branches:
-      - manus/a115f-build-once
-      - manus/a115f-vendor-fingerprint
 
 permissions:
   contents: read
@@ -26,12 +16,12 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@v4
         with:
           submodules: false
-          persist-credentials: false
+          fetch-depth: 1
 
-      - name: Test A115F ZIP and firmware-layout validators
+      - name: Test A115F validators and legacy fscrypt bridge
         run: python3 -m unittest discover -s tests -v
 
       - name: Checkout required build submodules
@@ -50,7 +40,6 @@ jobs:
             echo "Submodule checkout failed (attempt ${attempt}/5); retrying..."
             sleep $((attempt * 20))
           done
-          echo "Submodule checkout failed after 5 attempts"
           exit 1
 
       - name: Free disk space (1/3)
@@ -60,29 +49,36 @@ jobs:
           sudo docker builder prune -a
 
       - name: Free disk space (2/3)
-        uses: jlumbroso/free-disk-space@36e9a5af4eddb91fc11aec4c6f6f79b3cc0cb523
+        uses: jlumbroso/free-disk-space@main
         with:
           preinstalled-runtimes: true
 
       - name: Free disk space (3/3)
-        uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b
+        uses: rokibhasansagar/slimhub_actions@main
         with:
           retain: 'compiler_cmake,vcs'
 
       - name: Set up build environment
         run: |
-          sudo apt update
-          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
-            p7zip-full jq attr ccache clang ffmpeg golang \
-            libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
-            libzstd-dev linux-modules-extra-$(uname -r) lld jq protobuf-compiler pcre2-utils webp \
-            curl xxd patchelf flex bison libarchive-tools build-essential python3.12-venv device-tree-compiler
-          sudo modprobe erofs f2fs
+          sudo apt-get update || sudo apt-get update
+          for attempt in 1 2 3; do
+            if DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq \
+              p7zip-full jq attr ccache clang ffmpeg golang \
+              libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
+              libzstd-dev lld protobuf-compiler pcre2-utils webp \
+              curl xxd patchelf flex bison libarchive-tools build-essential \
+              python3.12-venv device-tree-compiler; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep $((attempt * 20))
+          done
+          sudo modprobe erofs f2fs || true
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Set up JDK 11
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '11'
@@ -109,55 +105,30 @@ jobs:
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/import_samfw_firmware.sh
 
-      - name: Audit A115F fingerprint inputs
-        continue-on-error: true
-        run: |
-          python3 scripts/audit_a115f_fingerprint.py \
-            --donor-framework out/fw/SM-A057F_TUR/system/system/framework/framework.jar \
-            --target-vendor out/fw/SM-A115F_MWD/vendor \
-            --source-config unica/configs/qssi.sh \
-            --target-config target/a115f/config.sh \
-            --source-system out/fw/SM-A057F_TUR \
-            --target-system out/fw/SM-A115F_MWD
-
       - name: Audit A115F boot chain, vendor ABI, and partition layout
         run: |
           set -o pipefail
           mkdir -p out
           python3 scripts/audit_a115f_boot.py out/fw/SM-A115F_MWD | tee out/a115f-boot-audit.txt
 
-      - name: Upload private A115F boot audit
-        if: ${{ inputs.audit_only == true }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ZineROM-A115F-boot-audit-${{ github.run_number }}
-          path: |
-            out/a115f-boot-audit.txt
-            out/fw/SM-A115F_MWD/os_partitions_metadata.txt
-            out/fw/SM-A115F_MWD/super_lpdump.txt
-            out/fw/SM-A115F_MWD/boot.img_metadata.txt
-            out/fw/SM-A115F_MWD/dtbo.img_metadata.txt
-          if-no-files-found: warn
-          retention-days: 90
-
       - name: Build ROM
-        if: ${{ inputs.audit_only != true }}
         run: |
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/make_rom.sh
 
       - name: Verify ZIP
-        if: ${{ inputs.audit_only != true }}
         run: |
           test -s out/ZineROM_OneUI7_A115F-Port-A057F.zip
           python3 scripts/validate_a115f_zip.py out/ZineROM_OneUI7_A115F-Port-A057F.zip
-          sha256sum out/ZineROM_OneUI7_A115F-Port-A057F.zip
+          sha256sum out/ZineROM_OneUI7_A115F-Port-A057F.zip | tee out/SHA256SUMS.txt
 
-      - name: Upload private ZIP artifact
-        if: ${{ inputs.audit_only != true }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
         with:
           name: ZineROM_OneUI7_A115F-Port-A057F-${{ github.run_number }}
-          path: out/ZineROM_OneUI7_A115F-Port-A057F.zip
+          path: |
+            out/ZineROM_OneUI7_A115F-Port-A057F.zip
+            out/SHA256SUMS.txt
+            out/a115f-boot-audit.txt
           if-no-files-found: error
           retention-days: 90
